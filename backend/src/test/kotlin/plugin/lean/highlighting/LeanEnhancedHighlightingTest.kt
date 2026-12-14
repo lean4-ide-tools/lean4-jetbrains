@@ -15,6 +15,10 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
     private lateinit var temporary: Path
@@ -26,11 +30,12 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
     private val executed = mutableListOf<ToolCommand>()
     private var version = "4.35.0"
     private var commit = "original"
+    private var probeError: Exception? = null
     private var buildError: Exception? = null
     private var loadError: Exception? = null
     private var startError: Exception? = null
     private var buildCount = 0
-    private var restarts = 0
+    private val restarts = AtomicInteger()
 
     override fun setUp() {
         super.setUp()
@@ -73,13 +78,17 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
             }
             arguments == listOf("run", "plugin-path") -> Gson().toJson(library.toString())
             else -> {
-                if (arguments.any { it.startsWith("--plugin=") }) loadError?.let { throw it }
+                if (arguments.any { it.startsWith("--plugin=") }) {
+                    loadError?.let { throw it }
+                } else {
+                    probeError?.let { throw it }
+                }
                 Gson().toJson(mapOf("version" to version, "githash" to commit))
             }
         }
     }
 
-    private fun session() = HighlightingSession(
+    private fun session(onRestart: () -> Unit = {}) = HighlightingSession(
         { compiler }, disabled,
         { command ->
             starts.add(command)
@@ -93,20 +102,23 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
                 override fun destroy() = Unit
             }, "Lean")
         },
-        { _, _ -> }, { restarts++ }
+        { _, _ -> }, {
+            restarts.incrementAndGet()
+            onRestart()
+        }
     )
 
-    fun testOnlyListedStableReleasesHaveBuildPlansIncludingLinkedToolchains() {
-        for (release in listOf("4.24.0", "4.25.0", "4.25.1", "4.25.2", "4.26.0", "4.28.0", "4.34.1", "4.35.0")) {
-            version = release
-            assertTrue(compiler.prepare(toolchain, plain.environmentMap()).isPresent)
-        }
-        for (release in listOf("4.23.0", "4.25.0-rc2", "4.30.0", "4.35.0-pre", "4.36.0")) {
-            version = release
+    fun testCompatibilityComesFromBuildingAndLoadingIncludingPrereleasesAndLinkedToolchains() {
+        val versions = listOf("4.36.0", "4.34.0-rc2", "4.99.0-nightly", "custom-build")
+        for (reportedVersion in versions) {
+            version = reportedVersion
             session().start(toolchain, plain, true)
-            assertSame(plain, starts.last())
+            assertTrue(starts.last().argumentsList().last().startsWith("--plugin="))
         }
-        assertEquals(0, buildCount)
+        assertEquals(versions.size, buildCount)
+        assertEquals(versions.size, executed.count { command ->
+            command.argumentsList().any { it.startsWith("--plugin=") }
+        })
     }
 
     fun testDisabledFeatureDoesNotInspectOrBuildTheToolchain() {
@@ -142,7 +154,24 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
             }
             assertEquals(before + 1, buildCount)
         }
-        assertEquals(0, restarts)
+        assertEquals(0, restarts.get())
+    }
+
+    fun testInspectionFailureStillStartsThePlainServer() {
+        probeError = IOException("cannot inspect this installation")
+        session().start(toolchain, plain, true)
+        assertSame(plain, starts.single())
+        assertEquals(0, buildCount)
+    }
+
+    fun testCachedLibraryLoadFailureFallsBackWithoutRebuilding() {
+        session().start(toolchain, plain, true)
+        loadError = IOException("cached library cannot be loaded")
+        repeat(2) {
+            session().start(toolchain, plain, true)
+            assertSame(plain, starts.last())
+        }
+        assertEquals(1, buildCount)
     }
 
     fun testAugmentedProcessCreationFailureRetriesTheUnmodifiedCommand() {
@@ -156,15 +185,51 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
     }
 
     fun testUnexpectedExitQuarantinesOnlyThatBuildAndRestartsOnce() {
-        val session = session()
+        val session = session { session().start(toolchain, plain, true) }
         session.start(toolchain, plain, true)
         repeat(2) { session.stopped(false) }
-        assertEquals(1, restarts)
-        session().start(toolchain, plain, true)
+        assertEquals(1, restarts.get())
+        assertEquals(2, starts.size)
         assertSame(plain, starts.last())
         commit = "another toolchain"
         session().start(toolchain, plain, true)
         assertTrue(starts.last().argumentsList().last().startsWith("--plugin="))
+    }
+
+    fun testEachCrashedSessionRecoversEvenWhenAnotherSessionDisabledItsBuild() {
+        val first = session()
+        val second = session()
+        first.start(toolchain, plain, true)
+        second.start(toolchain, plain, true)
+        first.stopped(false)
+        second.stopped(false)
+        assertEquals(2, restarts.get())
+        assertEquals(1, buildCount)
+        session().start(toolchain, plain, true)
+        assertSame(plain, starts.last())
+    }
+
+    fun testConcurrentTransportAndProcessFailuresRecoverOnlyOnce() {
+        val session = session()
+        session.start(toolchain, plain, true)
+        session.sent("""{"id":1,"method":"textDocument/semanticTokens/full"}""".toByteArray())
+        val ready = CyclicBarrier(2)
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val transport = workers.submit {
+                ready.await(10, TimeUnit.SECONDS)
+                session.received("""{"id":1,"error":{"code":-32902,"message":"crashed"}}""".toByteArray())
+            }
+            val process = workers.submit {
+                ready.await(10, TimeUnit.SECONDS)
+                session.stopped(false)
+            }
+            transport.get(10, TimeUnit.SECONDS)
+            process.get(10, TimeUnit.SECONDS)
+            assertEquals(1, restarts.get())
+        } finally {
+            workers.shutdownNow()
+        }
     }
 
     fun testSemanticFailureRestartsButDiagnosticsAndCancellationDoNot() {
@@ -177,14 +242,26 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
             session.sent("""{"id":1,"method":"textDocument/semanticTokens/full"}""".toByteArray())
             session.received("""{"id":1,"error":{"code":$code,"message":"cancelled"}}""".toByteArray())
         }
-        assertEquals(0, restarts)
+        assertEquals(0, restarts.get())
         session.sent("""{"id":2,"method":"textDocument/semanticTokens/range"}""".toByteArray())
         // A server-initiated request can legitimately use the same ID as our pending request.
         session.received("""{"id":2,"method":"workspace/semanticTokens/refresh"}""".toByteArray())
         session.received("""{"id":2,"error":{"code":-32603,"message":"classification failed"}}""".toByteArray())
-        assertEquals(1, restarts)
+        assertEquals(1, restarts.get())
         session().start(toolchain, plain, true)
         assertSame(plain, starts.last())
+    }
+
+    fun testEverySemanticTokenRequestKindRecoversWithThePlainServer() {
+        for (kind in listOf("full", "full/delta", "range")) {
+            commit = kind
+            val session = session { session().start(toolchain, plain, true) }
+            session.start(toolchain, plain, true)
+            session.sent("""{"id":1,"method":"textDocument/semanticTokens/$kind"}""".toByteArray())
+            session.received("""{"id":1,"error":{"code":-32603,"message":"failed"}}""".toByteArray())
+            assertSame(plain, starts.last())
+        }
+        assertEquals(3, restarts.get())
     }
 
     fun testNormalShutdownAndExplicitRequestCancellationDoNotTriggerFallback() {
@@ -197,7 +274,7 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
         session.sent("""{"id":3,"method":"shutdown"}""".toByteArray())
         session.received("""{"id":2,"error":{"code":-32603,"message":"shutting down"}}""".toByteArray())
         session.stopped(true)
-        assertEquals(0, restarts)
+        assertEquals(0, restarts.get())
         assertTrue(disabled.isEmpty())
     }
 
@@ -208,7 +285,16 @@ class LeanEnhancedHighlightingTest : BasePlatformTestCase() {
             session.start(toolchain, plain, true)
             session.received("""{"id":42,"error":{"code":$code,"message":"worker failed"}}""".toByteArray())
         }
-        assertEquals(2, restarts)
+        assertEquals(2, restarts.get())
+    }
+
+    fun testPlainServerFailureDoesNotEnterARestartLoop() {
+        val session = session()
+        buildError = IOException("incompatible server API")
+        session.start(toolchain, plain, true)
+        session.stopped(false)
+        assertSame(plain, starts.single())
+        assertEquals(0, restarts.get())
     }
 
     fun testCancellationPropagatesWithoutStartingAnotherProcess() {

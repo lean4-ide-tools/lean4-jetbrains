@@ -20,6 +20,7 @@ import plugin.lean.tooling.highlighting.HighlightingCompiler
 import plugin.lean.tooling.highlighting.HighlightingFailureDetector
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 /** Optional server augmentation. Quarantined build identities live only for this project's lifetime. */
 @Service(Service.Level.PROJECT)
@@ -49,7 +50,10 @@ internal class LeanEnhancedHighlighting(private val project: Project, private va
 
 internal data class StartedLeanProcess(val process: Process, val command: String)
 
-/** One process generation. The host owns process creation, reporting, project-wide quarantine, and restart. */
+/**
+ * One process generation. Transport and lifecycle callbacks can race; only one claims recovery.
+ * The host owns process creation, reporting, project-wide quarantine, and restart.
+ */
 internal class HighlightingSession(
     private val compiler: () -> HighlightingCompiler,
     private val disabled: MutableSet<String>,
@@ -58,22 +62,25 @@ internal class HighlightingSession(
     private val restart: () -> Unit
 ) {
     private val failures = HighlightingFailureDetector()
-    @Volatile private var active: HighlightingBuild? = null
+    private val active = AtomicReference<HighlightingBuild?>()
 
     fun start(toolchain: InstalledToolchain, plain: ToolCommand, enabled: Boolean): StartedLeanProcess {
         var build: HighlightingBuild? = null
         if (enabled) {
             try {
-                build = compiler().prepare(toolchain, plain.environmentMap()).orElse(null)
-                if (build != null && build.identity() !in disabled) {
+                build = compiler().prepare(toolchain, plain.environmentMap())
+                if (build.identity() !in disabled) {
                     val library = build.library()
-                    val command = ToolCommand(
-                        plain.executable(), plain.argumentsList() + "--plugin=$library",
-                        plain.directory(), plain.environmentMap()
-                    )
-                    val started = startProcess(command)
-                    active = build
-                    return started
+                    // Another workspace may have disabled this build while we were waiting for it.
+                    if (build.identity() !in disabled) {
+                        val command = ToolCommand(
+                            plain.executable(), plain.argumentsList() + "--plugin=$library",
+                            plain.directory(), plain.environmentMap()
+                        )
+                        val started = startProcess(command)
+                        active.set(build)
+                        return started
+                    }
                 }
             } catch (error: Exception) {
                 propagateCancellation(error)
@@ -95,12 +102,12 @@ internal class HighlightingSession(
     }
 
     fun stopped(shutdownNormally: Boolean) {
-        if (shutdownNormally) active = null
+        if (shutdownNormally) active.set(null)
         else disable("The augmented Lean server stopped unexpectedly")
     }
 
     private fun observe(action: () -> Unit) {
-        if (active == null) return
+        if (active.get() == null) return
         try {
             action()
         } catch (error: Exception) {
@@ -110,9 +117,8 @@ internal class HighlightingSession(
     }
 
     private fun disable(reason: String, error: Throwable? = null) {
-        val build = active ?: return
-        active = null
-        if (!disabled.add(build.identity())) return
+        val build = active.getAndSet(null) ?: return
+        disabled.add(build.identity())
         report("$reason; restarting Lean with standard highlighting", error)
         restart()
     }

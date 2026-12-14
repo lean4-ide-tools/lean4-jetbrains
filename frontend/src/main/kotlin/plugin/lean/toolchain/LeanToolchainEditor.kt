@@ -56,7 +56,7 @@ internal class LeanToolchainEditor(
         parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]) + Dispatchers.EDT
     )
     private val enabled = JBCheckBox("Enable Lean language server")
-    private val enhancedHighlighting = JBCheckBox("Enable richer semantic highlighting on supported toolchains")
+    private val enhancedHighlighting = JBCheckBox("Enable richer semantic highlighting")
     private val executable = JBTextField().apply {
         emptyText.text = "Detect from ELAN_HOME and PATH"
         accessibleContext.accessibleName = "Elan executable"

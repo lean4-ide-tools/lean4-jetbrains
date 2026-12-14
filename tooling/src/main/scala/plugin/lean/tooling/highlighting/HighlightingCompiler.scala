@@ -9,11 +9,10 @@ import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, StandardOpenOption}
 import java.security.MessageDigest
-import java.util.{HexFormat, List as JavaList, Map as JavaMap, Optional}
+import java.util.{HexFormat, List as JavaList, Map as JavaMap}
 import java.util.function.BiFunction
 import java.util.zip.ZipInputStream
 import scala.jdk.CollectionConverters.*
-import scala.jdk.OptionConverters.*
 
 /** Builds only bundled sources, with the selected installation's tools, outside the user's project. */
 final class HighlightingCompiler(
@@ -34,10 +33,8 @@ final class HighlightingCompiler(
       }.toMap
     } finally zip.close()
   }
-  private val releases = new String(sources(Path.of("supported-versions.txt")), UTF_8).linesIterator.toSet
-
-  /** Unsupported releases, including prereleases, have no build plan. Linked toolchains are inspected too. */
-  def prepare(toolchain: InstalledToolchain, environment: JavaMap[String, String]): Optional[HighlightingBuild] = {
+  /** Identifies the selected installation; building and loading the library determine compatibility. */
+  def prepare(toolchain: InstalledToolchain, environment: JavaMap[String, String]): HighlightingBuild = {
     checkCancelled.run()
     Files.createDirectories(cacheRoot)
     val suffix = if windows then ".exe" else ""
@@ -52,24 +49,22 @@ final class HighlightingCompiler(
       execute.apply(new ToolCommand(lean, JavaList.of("--run", probe.toString), cacheRoot, isolated), 15_000)
     } finally Files.deleteIfExists(probe)
     val (version, commit) = HighlightingCompiler.readIdentity(report)
-    Option.when(releases.contains(version)) {
-      val digest = MessageDigest.getInstance("SHA-256")
-      digest.update(sourceDigest)
-      for (value <- List(version, commit, lean.toString, lake.toString)) {
-        val bytes = value.getBytes(UTF_8)
-        digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
-        digest.update(bytes)
-      }
-      // Replacing an installation in place must not reuse an older native build.
-      for (path <- List(lean, lake)) {
-        digest.update(ByteBuffer.allocate(16)
-          .putLong(Files.size(path)).putLong(Files.getLastModifiedTime(path).toMillis).array())
-      }
-      val identity = HexFormat.of().formatHex(digest.digest())
-      new HighlightingBuild(
-        identity, cacheRoot.resolve(identity), lean, lake, isolated, sources, execute, checkCancelled
-      )
-    }.toJava
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update(sourceDigest)
+    for (value <- List(version, commit, lean.toString, lake.toString)) {
+      val bytes = value.getBytes(UTF_8)
+      digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
+      digest.update(bytes)
+    }
+    // Replacing an installation in place must not reuse an older native build.
+    for (path <- List(lean, lake)) {
+      digest.update(ByteBuffer.allocate(16)
+        .putLong(Files.size(path)).putLong(Files.getLastModifiedTime(path).toMillis).array())
+    }
+    val identity = HexFormat.of().formatHex(digest.digest())
+    new HighlightingBuild(
+      identity, cacheRoot.resolve(identity), lean, lake, isolated, sources, execute, checkCancelled
+    )
   }
 }
 

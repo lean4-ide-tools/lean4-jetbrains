@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.2]
+
+### Changed
+
+- Richer semantic highlighting automatically checks compatibility with the selected Lean toolchain,
+  including newer releases, release candidates, and local builds.
+
+### Fixed
+
+- Recovery from highlighting failures restarts Lean with standard highlighting even when another workspace
+  has already disabled the same library. Concurrent failure reports trigger only one restart per server.
+- Semantic token delta request failures also trigger fallback to standard highlighting.
+
 ## [0.1.1]
 
 ### Added

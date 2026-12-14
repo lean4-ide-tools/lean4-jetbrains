@@ -20,7 +20,10 @@ final class HighlightingFailureDetector {
         requests = Set.empty
       }
       case "$/cancelRequest" => requests -= message.getAsJsonObject("params").get("id")
-      case "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+      case (
+        "textDocument/semanticTokens/full" | "textDocument/semanticTokens/full/delta" |
+        "textDocument/semanticTokens/range"
+      ) => {
         if !closing then requests += message.get("id")
       }
       case _ => ()

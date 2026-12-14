@@ -2,7 +2,7 @@ import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 
 val highlightingSources = tasks.register<Zip>("highlightingSources") {
     from(rootProject.layout.projectDirectory.dir("semantic-highlighting")) {
-        include("**/*.lean", "supported-versions.txt", "LICENSE")
+        include("**/*.lean", "LICENSE")
         exclude(".lake/**")
     }
     archiveFileName = "semantic-highlighting.zip"
